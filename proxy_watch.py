@@ -17,13 +17,25 @@ isolation (a dead RPC for one contract no longer loses the whole run,
 and its previous snapshot is preserved so a change during the outage
 is still caught on recovery), timestamped change history in the state
 file, atomic state writes, and corrupt-state recovery.
+
+v0.3: beacon proxies resolve beacon.implementation() (the upgrade
+happens inside the beacon; the proxy's own slots never change, so a
+slot-only monitor missed it entirely); EIP-1167 minimal-proxy clones
+(implementation embedded in bytecode, slots empty) and
+implementation()-getter proxies are detected instead of reported as
+"not a proxy"; an address with no code is flagged separately from a
+non-proxy contract. A malformed storage word is now an error that
+preserves the previous snapshot instead of overwriting the baseline
+with None and silently absorbing the next real upgrade.
 """
 from __future__ import annotations
 
 import argparse
 import http.client
 import json
+import math
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -31,8 +43,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 HISTORY_CAP = 500
 
 # EIP-1967 storage slots: bytes32(uint256(keccak256("eip1967.proxy.*")) - 1)
@@ -41,13 +54,30 @@ SLOTS = {
     "admin": "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103",
     "beacon": "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50",
 }
-SELECTORS = {"owner": "0x8da5cb5b", "paused": "0x5c975abb"}  # owner(), paused()
+# Pre-EIP-1967 ZeppelinOS unstructured-storage slots:
+# keccak256("org.zeppelinos.proxy.*") with NO -1. Still live on major
+# proxies (verified 2026-12-18: Base USDC's EIP-1967 slots are zero and
+# its implementation/admin live here), so an EIP-1967-only monitor
+# reports them as "not a proxy" and misses their upgrades entirely.
+LEGACY_SLOTS = {
+    "implementation": "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3",
+    "admin": "0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b",
+}
+SELECTORS = {"owner": "0x8da5cb5b", "paused": "0x5c975abb",
+             "implementation": "0x5c60da1b"}  # owner(), paused(), implementation()
+# Canonical EIP-1167 minimal proxy: 45-byte runtime with the
+# implementation address embedded; its storage slots are all empty.
+EIP1167_RE = re.compile(
+    r"^0x363d3d373d3d3d363d73([0-9a-fA-F]{40})"
+    r"5af43d82803e903d91602b57fd5bf3$")
 SEVERITY = {
     "implementation": "critical",
+    "beacon_implementation": "critical",
     "admin": "critical",
     "beacon": "high",
     "owner": "high",
     "paused": "medium",
+    "proxy_standard": "high",
 }
 # Public endpoints per chain, tried in order (failover). Free nodes go
 # down / rate-limit routinely; a monitor that dies with its one RPC
@@ -103,6 +133,26 @@ def decode_bool_result(result: str | None) -> bool | None:
     return int(h, 16) != 0
 
 
+def slot_address_strict(word, field_name: str) -> str:
+    """A storage slot read MUST be a 32-byte word. Anything else is a
+    broken endpoint, not data: returning None here used to overwrite
+    the baseline, after which the None-transition noise rule silently
+    absorbed the next real upgrade. Raise so the caller preserves the
+    previous snapshot instead."""
+    addr = slot_to_address(word)
+    if addr is None:
+        raise RpcError(f"malformed {field_name} slot word: {word!r}")
+    return addr
+
+
+def parse_eip1167(code) -> str | None:
+    """Embedded implementation of a canonical EIP-1167 clone, else None."""
+    if not isinstance(code, str):
+        return None
+    m = EIP1167_RE.match(code.strip())
+    return "0x" + m.group(1).lower() if m else None
+
+
 def _is_revert(error) -> bool:
     """eth_call execution-reverted: a property of the contract, not the
     endpoint -- retrying/failing over cannot change the answer."""
@@ -156,10 +206,18 @@ class JsonRpc:
                 except (urllib.error.URLError, TimeoutError, OSError,
                         http.client.HTTPException, ValueError) as e:
                     errors.append(f"{url}: {e}")
+                    # A DNS failure will not heal within one run and can
+                    # hang for tens of seconds per attempt: fail over
+                    # immediately instead of paying it `retries` times.
+                    reason = getattr(e, "reason", e)
+                    if isinstance(reason, socket.gaierror):
+                        self.urls = [u for u in self.urls if u != url] + [url]
+                        break
                     if attempt < self.retries:
                         self._sleep(0.5 * (attempt + 1))
                         continue
-                    break  # next endpoint
+                    self.urls = [u for u in self.urls if u != url] + [url]
+                    break  # next endpoint, this one demoted
                 if isinstance(resp, dict) and resp.get("error"):
                     if _is_revert(resp["error"]):
                         raise RpcError(f"{method}: {resp['error']}")
@@ -198,10 +256,14 @@ class Contract:
 
 def load_config(path: str) -> list[Contract]:
     data = json.loads(Path(path).read_text())
-    items = data["contracts"] if isinstance(data, dict) else data
-    out = []
+    items = data.get("contracts") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError("config must be a list or {\"contracts\": [...]}")
+    out, seen_keys, seen_names = [], set(), set()
     for it in items:
-        addr = str(it.get("address", ""))
+        if not isinstance(it, dict):
+            raise ValueError(f"config entry is not an object: {it!r}")
+        addr = str(it.get("address", "")).strip()
         if not valid_address(addr):
             raise ValueError(f"invalid address for {it.get('name')!r}: {addr!r}")
         rpc = it.get("rpc")
@@ -210,8 +272,24 @@ def load_config(path: str) -> list[Contract]:
                 and all(isinstance(u, str) and u for u in rpc)):
             raise ValueError(f"invalid rpc for {it.get('name')!r}: {rpc!r} "
                              "(want a URL string or non-empty list of URLs)")
-        out.append(Contract(name=str(it.get("name") or addr), address=addr,
-                            chain=str(it.get("chain", "ethereum")), rpc=rpc))
+        for url in ([rpc] if isinstance(rpc, str) else rpc or []):
+            if urlparse(url).scheme not in ("http", "https"):
+                raise ValueError(f"rpc for {it.get('name')!r} must be "
+                                 f"http(s), got {url!r}")
+        name = str(it.get("name") or addr).strip() or addr
+        chain = str(it.get("chain", "ethereum")).strip().lower()
+        contract = Contract(name=name, address=addr, chain=chain, rpc=rpc)
+        # Duplicates used to silently overwrite each other in the state
+        # file / error report, so one of the two was never monitored.
+        if contract.key in seen_keys:
+            raise ValueError(f"duplicate contract {contract.key} "
+                             f"({name!r}); remove one entry")
+        if name in seen_names:
+            raise ValueError(f"duplicate contract name {name!r}; "
+                             "names key the error report, make them unique")
+        seen_keys.add(contract.key)
+        seen_names.add(name)
+        out.append(contract)
     if not out:
         raise ValueError("config has no contracts")
     return out
@@ -230,16 +308,69 @@ def snapshot(contract: Contract, rpc: JsonRpc | None = None) -> dict:
         snap["block"] = None
     for field_name, slot in SLOTS.items():
         word = rpc.call("eth_getStorageAt", [contract.address, slot, "latest"])
-        snap[field_name] = slot_to_address(word)
+        snap[field_name] = slot_address_strict(word, field_name)
+    standard = ("eip1967" if any(snap[f] != ZERO for f in SLOTS) else None)
+    snap["has_code"] = None  # only probed when slots say "not a proxy"
+    if standard is None:
+        # Legacy ZeppelinOS fallback, only when EIP-1967 is fully empty
+        # (a mixed read would be ambiguous). A failure here propagates:
+        # baselining the all-zero EIP-1967 read instead would make the
+        # next successful legacy read look like a fresh upgrade.
+        legacy = {f: slot_address_strict(rpc.call(
+            "eth_getStorageAt", [contract.address, slot, "latest"]), f)
+            for f, slot in LEGACY_SLOTS.items()}
+        if any(v != ZERO for v in legacy.values()):
+            snap.update(legacy)
+            standard = "zeppelinos-legacy"
+    if standard is None:
+        # Slots empty: distinguish an EOA / wrong-chain address (no
+        # code -- almost certainly a config mistake) from a real
+        # contract, and catch proxies whose implementation is not in
+        # a slot at all: EIP-1167 clones embed it in bytecode, and
+        # EIP-897-style proxies expose implementation().
+        code = rpc.call("eth_getCode", [contract.address, "latest"])
+        if not isinstance(code, str) or not code.startswith("0x"):
+            raise RpcError(f"malformed eth_getCode result: {code!r}")
+        snap["has_code"] = code not in ("0x", "0x0")
+        clone_impl = parse_eip1167(code)
+        if clone_impl and clone_impl != ZERO:
+            snap["implementation"] = clone_impl
+            standard = "eip1167-clone"
+        elif snap["has_code"]:
+            try:
+                res = rpc.call("eth_call", [{"to": contract.address,
+                                             "data": SELECTORS["implementation"]},
+                                            "latest"])
+            except RpcError:
+                res = None
+            getter_impl = decode_address_result(res)
+            if getter_impl and getter_impl != ZERO:
+                snap["implementation"] = getter_impl
+                standard = "implementation-call"
+    snap["proxy_standard"] = standard
+    # Beacon proxy: the implementation lives in the beacon contract and
+    # upgrades there leave every proxy slot untouched -- resolve it, or
+    # the exact event this tool exists for is invisible. Best-effort
+    # (a beacon that does not answer implementation() stays None).
+    snap["beacon_implementation"] = None
+    if snap.get("beacon") not in (None, ZERO):
+        try:
+            res = rpc.call("eth_call", [{"to": snap["beacon"],
+                                         "data": SELECTORS["implementation"]},
+                                        "latest"])
+        except RpcError:
+            res = None
+        snap["beacon_implementation"] = decode_address_result(res)
     # owner()/paused() are best-effort: many proxies don't answer them.
-    for field_name, sel in SELECTORS.items():
+    for field_name in ("owner", "paused"):
+        sel = SELECTORS[field_name]
         try:
             res = rpc.call("eth_call", [{"to": contract.address, "data": sel}, "latest"])
         except RpcError:
             res = None
         snap[field_name] = (decode_address_result(res) if field_name == "owner"
                             else decode_bool_result(res))
-    snap["is_proxy"] = any(snap[f] not in (None, ZERO) for f in SLOTS)
+    snap["is_proxy"] = standard is not None
     return snap
 
 
@@ -265,7 +396,8 @@ def diff_snapshots(old: dict, new: dict) -> list[Change]:
         old_snap = old.get(key)
         if not old_snap:
             continue
-        for f in ("implementation", "admin", "beacon", "owner", "paused"):
+        for f in ("implementation", "beacon_implementation", "admin",
+                  "beacon", "owner", "paused", "proxy_standard"):
             o, n = old_snap.get(f), new_snap.get(f)
             if o is None or n is None or o == n:
                 continue
@@ -284,7 +416,10 @@ def load_state(state_file: Path) -> tuple[dict, list, str | None]:
     try:
         data = json.loads(state_file.read_text())
         snapshots, history = data["snapshots"], data.get("history", [])
-        if not isinstance(snapshots, dict) or not isinstance(history, list):
+        if (not isinstance(snapshots, dict)
+                or not all(isinstance(v, dict) for v in snapshots.values())
+                or not isinstance(history, list)
+                or not all(isinstance(h, dict) for h in history)):
             raise ValueError("unexpected state shape")
         return snapshots, history, None
     except (ValueError, KeyError, TypeError, OSError) as e:
@@ -307,7 +442,8 @@ def save_state(state_file: Path, snapshots: dict, history: list) -> None:
 
 
 def run(config_path: str, state_path: str, transport=None,
-        now: str | None = None, sleep=None) -> tuple[int, dict]:
+        now: str | None = None, sleep=None,
+        timeout: float = 15.0) -> tuple[int, dict]:
     contracts = load_config(config_path)
     state_file = Path(state_path)
     previous, history, warning = load_state(state_file)
@@ -315,7 +451,8 @@ def run(config_path: str, state_path: str, transport=None,
     for c in contracts:
         try:
             current[c.key] = snapshot(
-                c, rpc=JsonRpc(c.rpc_urls, transport=transport, sleep=sleep))
+                c, rpc=JsonRpc(c.rpc_urls, transport=transport, sleep=sleep,
+                                timeout=timeout))
         except (RpcError, ValueError) as e:
             # Isolate the failure: other contracts still get checked and
             # saved, and this one's old snapshot is preserved so an
@@ -333,7 +470,9 @@ def run(config_path: str, state_path: str, transport=None,
         "errors": errors,
         "state_warning": warning,
         "non_proxy": [s["name"] for s in current.values()
-                      if not s.get("is_proxy")],
+                      if not s.get("is_proxy") and s.get("has_code") is not False],
+        "no_code": [s["name"] for s in current.values()
+                    if s.get("has_code") is False],
         "changes": [c.to_dict() for c in changes],
         "history_count": len(history),
         "snapshots": current,
@@ -351,14 +490,20 @@ def main(argv=None) -> int:
     p.add_argument("--history", type=int, metavar="N",
                    help="print the last N recorded changes from the state "
                         "file and exit (no network, no --config needed)")
+    p.add_argument("--timeout", type=float, default=15.0,
+                   help="per-request RPC timeout seconds (default 15)")
     p.add_argument("--version", action="version",
                    version=f"proxy-watch {__version__}")
     args = p.parse_args(argv)
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        p.error("--timeout must be a positive number of seconds")
+    if args.history is not None and args.history < 1:
+        p.error("--history N needs N >= 1")
     if args.history is not None:
         _, history, warning = load_state(Path(args.state))
         if warning:
             print(f"warning: {warning}", file=sys.stderr)
-        for h in history[-args.history:] if args.history > 0 else []:
+        for h in history[-args.history:]:
             print(f"{h.get('ts', '?')} [{str(h.get('severity', '?')).upper()}] "
                   f"{h.get('contract')}: {h.get('field')} "
                   f"{h.get('old')} -> {h.get('new')}")
@@ -368,7 +513,7 @@ def main(argv=None) -> int:
     if not args.config:
         p.error("--config is required (unless --history is used)")
     try:
-        code, report = run(args.config, args.state)
+        code, report = run(args.config, args.state, timeout=args.timeout)
     except (RpcError, ValueError, OSError, KeyError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -379,8 +524,14 @@ def main(argv=None) -> int:
             print(f"warning: {report['state_warning']}", file=sys.stderr)
         if report["baseline"]:
             print(f"baseline written for {report['contracts']} contract(s)")
+        for name in report["no_code"]:
+            print(f"warning: {name} has NO CODE at that address on that "
+                  "chain (EOA, wrong chain, or destroyed?) -- nothing "
+                  "is being monitored")
         for name in report["non_proxy"]:
-            print(f"warning: {name} has empty EIP-1967 slots (not a proxy?)")
+            print(f"warning: {name} shows no proxy pattern (empty slots, "
+                  "not a clone, no implementation()) -- only "
+                  "owner/paused are monitored")
         for name, err in report["errors"].items():
             print(f"error: {name}: {err} (previous snapshot kept)",
                   file=sys.stderr)

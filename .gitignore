@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+proxy-watch-state.json*
+contracts.json

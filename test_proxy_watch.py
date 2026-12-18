@@ -17,20 +17,44 @@ def word(addr):
     return "0x" + "0" * 24 + addr[2:]
 
 
+BEACON = "0x" + "bb" * 20
+
+
+def clone_code(impl):
+    return ("0x363d3d373d3d3d363d73" + impl[2:]
+            + "5af43d82803e903d91602b57fd5bf3")
+
+
 def make_transport(impl=IMPL_OLD, admin=ADMIN, beacon=pw.ZERO, owner=None,
-                   paused=None, fail_call=False):
+                   paused=None, fail_call=False,
+                   legacy_impl=pw.ZERO, legacy_admin=pw.ZERO,
+                   code="0x60006000", beacon_impl=None, getter_impl=None,
+                   impl_word=None):
     slots = {pw.SLOTS["implementation"]: word(impl),
              pw.SLOTS["admin"]: word(admin),
-             pw.SLOTS["beacon"]: word(beacon)}
+             pw.SLOTS["beacon"]: word(beacon),
+             pw.LEGACY_SLOTS["implementation"]: word(legacy_impl),
+             pw.LEGACY_SLOTS["admin"]: word(legacy_admin)}
 
     def transport(url, payload):
         m, params = payload["method"], payload["params"]
         if m == "eth_getStorageAt":
-            return {"result": slots[params[1]]}
+            if impl_word is not None and params[1] == pw.SLOTS["implementation"]:
+                return {"result": impl_word}
+            return {"result": slots.get(params[1], word(pw.ZERO))}
+        if m == "eth_getCode":
+            return {"result": code}
         if m == "eth_call":
             if fail_call:
                 return {"error": {"code": -32000, "message": "execution reverted"}}
             sel = params[0]["data"]
+            if sel == pw.SELECTORS["implementation"]:
+                if params[0]["to"].lower() == BEACON:
+                    return {"result": word(beacon_impl)} if beacon_impl \
+                        else {"error": {"code": 3,
+                                        "message": "execution reverted"}}
+                return {"result": word(getter_impl)} if getter_impl \
+                    else {"result": "0x"}
             if sel == pw.SELECTORS["owner"]:
                 return {"result": word(owner) if owner else "0x"}
             if sel == pw.SELECTORS["paused"]:
@@ -293,6 +317,178 @@ class IsolationHistoryTest(unittest.TestCase):
                                        "severity": "critical"}])
             self.assertEqual(pw.main(["--state", str(state),
                                       "--history", "5"]), 0)
+
+
+class LegacySlotTest(unittest.TestCase):
+    """Pre-EIP-1967 ZeppelinOS proxies (e.g. Base USDC, verified live
+    2026-12-18): EIP-1967 slots zero, impl/admin in legacy slots."""
+
+    def contract(self):
+        return pw.Contract(name="usdc-like", address=PROXY, chain="base")
+
+    def test_legacy_fallback_detects_proxy(self):
+        t = make_transport(impl=pw.ZERO, admin=pw.ZERO,
+                           legacy_impl=IMPL_OLD, legacy_admin=ADMIN)
+        snap = pw.snapshot(self.contract(),
+                           rpc=pw.JsonRpc("x", transport=t, sleep=NO_SLEEP))
+        self.assertTrue(snap["is_proxy"])
+        self.assertEqual(snap["implementation"], IMPL_OLD)
+        self.assertEqual(snap["admin"], ADMIN)
+        self.assertEqual(snap["proxy_standard"], "zeppelinos-legacy")
+
+    def test_eip1967_wins_over_legacy(self):
+        t = make_transport(legacy_impl=IMPL_NEW, legacy_admin=IMPL_NEW)
+        snap = pw.snapshot(self.contract(),
+                           rpc=pw.JsonRpc("x", transport=t, sleep=NO_SLEEP))
+        self.assertEqual(snap["implementation"], IMPL_OLD)
+        self.assertEqual(snap["proxy_standard"], "eip1967")
+
+    def test_legacy_upgrade_and_standard_migration_alert(self):
+        old = {"base:" + PROXY: {"name": "v", "implementation": IMPL_OLD,
+                                 "admin": ADMIN, "beacon": pw.ZERO,
+                                 "owner": None, "paused": None,
+                                 "proxy_standard": "zeppelinos-legacy"}}
+        new = {"base:" + PROXY: {**old["base:" + PROXY],
+                                 "implementation": IMPL_NEW,
+                                 "proxy_standard": "eip1967"}}
+        fields = [c.field for c in pw.diff_snapshots(old, new)]
+        self.assertEqual(fields, ["implementation", "proxy_standard"])
+
+
+class BeaconCloneGetterTest(unittest.TestCase):
+    """v0.3 blind spots: beacon-internal upgrades, EIP-1167 clones,
+    implementation()-getter proxies, no-code addresses."""
+
+    def contract(self):
+        return pw.Contract(name="vault", address=PROXY, chain="base")
+
+    def snap(self, t):
+        return pw.snapshot(self.contract(),
+                           rpc=pw.JsonRpc("x", transport=t, sleep=NO_SLEEP))
+
+    def test_beacon_implementation_resolved(self):
+        t = make_transport(impl=pw.ZERO, admin=pw.ZERO, beacon=BEACON,
+                           beacon_impl=IMPL_OLD)
+        snap = self.snap(t)
+        self.assertEqual(snap["beacon_implementation"], IMPL_OLD)
+        self.assertTrue(snap["is_proxy"])
+
+    def test_beacon_internal_upgrade_alerts_critical(self):
+        # proxy slots identical; only the beacon's implementation moved
+        old = {"base:" + PROXY: {"name": "v", "implementation": pw.ZERO,
+                                 "admin": pw.ZERO, "beacon": BEACON,
+                                 "beacon_implementation": IMPL_OLD,
+                                 "owner": None, "paused": None,
+                                 "proxy_standard": "eip1967"}}
+        new = {"base:" + PROXY: {**old["base:" + PROXY],
+                                 "beacon_implementation": IMPL_NEW}}
+        ch = pw.diff_snapshots(old, new)
+        self.assertEqual([(c.field, c.severity) for c in ch],
+                         [("beacon_implementation", "critical")])
+
+    def test_beacon_not_answering_is_none_not_fatal(self):
+        t = make_transport(impl=pw.ZERO, admin=pw.ZERO, beacon=BEACON)
+        snap = self.snap(t)
+        self.assertIsNone(snap["beacon_implementation"])
+        self.assertTrue(snap["is_proxy"])
+
+    def test_eip1167_clone_detected(self):
+        t = make_transport(impl=pw.ZERO, admin=pw.ZERO,
+                           code=clone_code(IMPL_OLD))
+        snap = self.snap(t)
+        self.assertEqual((snap["implementation"], snap["proxy_standard"]),
+                         (IMPL_OLD, "eip1167-clone"))
+        self.assertTrue(snap["is_proxy"])
+
+    def test_parse_eip1167_rejects_lookalikes(self):
+        self.assertEqual(pw.parse_eip1167(clone_code(IMPL_OLD)), IMPL_OLD)
+        self.assertIsNone(pw.parse_eip1167(clone_code(IMPL_OLD) + "00"))
+        self.assertIsNone(pw.parse_eip1167("0x60006000"))
+        self.assertIsNone(pw.parse_eip1167(None))
+
+    def test_implementation_getter_proxy_detected(self):
+        t = make_transport(impl=pw.ZERO, admin=pw.ZERO,
+                           getter_impl=IMPL_OLD)
+        snap = self.snap(t)
+        self.assertEqual((snap["implementation"], snap["proxy_standard"]),
+                         (IMPL_OLD, "implementation-call"))
+
+    def test_no_code_flagged_separately(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "cfg.json"
+            cfg.write_text(json.dumps([{"name": "typo", "address": PROXY,
+                                        "chain": "base"}]))
+            t = make_transport(impl=pw.ZERO, admin=pw.ZERO, code="0x")
+            code, rep = pw.run(str(cfg), str(Path(d) / "s.json"),
+                               transport=t, sleep=NO_SLEEP)
+            self.assertEqual(rep["no_code"], ["typo"])
+            self.assertEqual(rep["non_proxy"], [])
+
+
+class RobustnessV03Test(unittest.TestCase):
+    def _cfg(self, d, contracts):
+        cfg = Path(d) / "cfg.json"
+        cfg.write_text(json.dumps(contracts))
+        return str(cfg)
+
+    def test_malformed_slot_word_preserves_baseline(self):
+        # regression: garbage read used to erase the baseline to None,
+        # then the real upgrade was absorbed as a None-transition
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._cfg(d, [{"name": "v", "address": PROXY,
+                                 "chain": "base"}])
+            state = str(Path(d) / "s.json")
+            self.assertEqual(pw.run(cfg, state, transport=make_transport(),
+                                    sleep=NO_SLEEP)[0], 0)
+            code, rep = pw.run(cfg, state,
+                               transport=make_transport(impl_word="0x1234"),
+                               sleep=NO_SLEEP)
+            self.assertEqual(code, 1)
+            self.assertIn("malformed", rep["errors"]["v"])
+            code, rep = pw.run(cfg, state,
+                               transport=make_transport(impl=IMPL_NEW),
+                               sleep=NO_SLEEP)
+            self.assertEqual(code, 2)
+            self.assertEqual(rep["changes"][0]["field"], "implementation")
+
+    def test_wrong_shape_state_rebaselines_not_crashes(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._cfg(d, [{"name": "v", "address": PROXY,
+                                 "chain": "base"}])
+            state = Path(d) / "s.json"
+            state.write_text(json.dumps(
+                {"snapshots": {"base:" + PROXY: "junk"}, "history": []}))
+            code, rep = pw.run(cfg, str(state), transport=make_transport(),
+                               sleep=NO_SLEEP)
+            self.assertEqual((code, rep["baseline"]), (0, True))
+            self.assertTrue(Path(str(state) + ".bak").exists())
+
+    def test_config_duplicates_case_and_scheme(self):
+        with tempfile.TemporaryDirectory() as d:
+            dup = self._cfg(d, [{"name": "a", "address": PROXY},
+                                {"name": "b", "address": PROXY}])
+            with self.assertRaises(ValueError):
+                pw.load_config(dup)
+            dup_name = self._cfg(d, [{"name": "a", "address": PROXY},
+                                     {"name": "a",
+                                      "address": "0x" + "dd" * 20}])
+            with self.assertRaises(ValueError):
+                pw.load_config(dup_name)
+            bad_rpc = self._cfg(d, [{"name": "a", "address": PROXY,
+                                     "rpc": "file:///etc/passwd"}])
+            with self.assertRaises(ValueError):
+                pw.load_config(bad_rpc)
+            ok = self._cfg(d, [{"name": "a", "address": PROXY,
+                                "chain": " Base "}])
+            self.assertEqual(pw.load_config(ok)[0].chain, "base")
+
+    def test_cli_param_validation(self):
+        for argv in (["--history", "0"], ["--history", "-3"],
+                     ["--timeout", "0", "--config", "x"],
+                     ["--timeout", "nan", "--config", "x"]):
+            with self.assertRaises(SystemExit) as ctx:
+                pw.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

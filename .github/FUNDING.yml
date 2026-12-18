@@ -1,0 +1,4 @@
+# Crypto donations via block-explorer address pages.
+# USDC/USDT on Base: 0xA1F1941506de0ba53f35EEF613EEB40AB5a38CAf
+# USDT on TRON (TRC-20): TDu5so5PQ1myMa8BCm77onFMkUWFXh3ie2
+custom: ["https://basescan.org/address/0xA1F1941506de0ba53f35EEF613EEB40AB5a38CAf", "https://tronscan.org/#/address/TDu5so5PQ1myMa8BCm77onFMkUWFXh3ie2"]
